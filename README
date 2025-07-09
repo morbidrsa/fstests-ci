@@ -1,0 +1,9 @@
+KERNEL CI
+---------
+
+Collection of scripts I use to test patches for the Linux Kernel.
+
+Uses virtme-ng [1] to do the heavy lifting.
+
+
+[1] https://github.com/arighi/virtme-ng/
