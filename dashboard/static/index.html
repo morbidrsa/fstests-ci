@@ -1,0 +1,71 @@
+<!doctype html>
+
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>xfstests Results Dashboard</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1><span class="logo">&#9654;</span> xfstests Results Dashboard</h1>
+    <div class="sub" id="srcinfo">Live view of the runner's results directory - with failed-test output &amp; diffs</div>
+  </div>
+  <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+    <span class="conn" id="conn"><span class="dot"></span>connecting...</span>
+    <button class="btn secondary" id="refreshBtn">&#8635; Refresh now</button>
+  </div>
+</header>
+
+<main>
+  <div id="offline" class="hidden">
+    Could not reach the server API.<br>
+    <span style="font-size:12px">This page expects to be served by <code>xfstests_dashboard.py</code>.</span>
+    <div class="err" id="loaderr"></div>
+  </div>
+
+  <section id="dashboard" class="hidden">
+    <div class="cards" id="cards"></div>
+
+    <div class="toolbar">
+      <input type="search" id="search" placeholder="Search run, section, test, or failure text..." />
+      <select id="statusFilter">
+        <option value="">All runs</option>
+        <option value="clean">Only clean runs</option>
+        <option value="failed">Only runs with failures</option>
+      </select>
+      <select id="sortSel">
+        <option value="date-desc">Newest first</option>
+        <option value="date-asc">Oldest first</option>
+        <option value="fail-desc">Most failures</option>
+        <option value="rate-asc">Worst pass rate</option>
+      </select>
+      <button class="btn secondary hidden" id="loadAllBtn" title="Fetch and parse every log body in the browser - needed for full-text search over failed-test output">load all log bodies</button>
+    </div>
+
+    <div class="trend">
+      <h3>Pass rate over time</h3>
+      <div class="sub">Percentage of executed tests that passed, per run (chronological)</div>
+      <svg id="trendsvg" preserveAspectRatio="none" viewBox="0 0 1000 160"></svg>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>Run</th><th>FSTYP</th><th style="width:22%">Pass / Fail / Not run</th>
+          <th>Executed</th><th>Failed</th><th>Not run</th><th>Splats</th><th>Pass rate</th>
+        </tr>
+      </thead>
+      <tbody id="runsBody"></tbody>
+    </table>
+    <div class="summaryline" id="summaryline"></div>
+  </section>
+</main>
+
+<footer>Served by fstests-dashboard.py ,  dashboard v2.0 ,  append <code>?debug=1</code> to the URL for fetch/parse diagnostics ,  headline counts come from the server; log bodies are fetched on demand ,  auto-refresh 30s</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

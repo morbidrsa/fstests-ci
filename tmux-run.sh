@@ -14,7 +14,7 @@ else
 	exit
 fi
 
-tmux -f /dev/null new-session -d -s 'fstests' $DIR/$runscript \; \
+tmux -f /dev/null new-session -d -s 'fstests' $DIR/$runscript "${LOGNAME%.log}" \; \
 	pipe-pane "cat > $DIR/results/$LOGNAME"
 
 echo "tmux session started. Attach with 'tmux attach-session -t fstests'"

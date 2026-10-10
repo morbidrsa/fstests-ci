@@ -27,7 +27,7 @@ systemd-run --user \
 	--property=MemoryMax=9G \
 	--property=StandardOutput=file:$DIR/results/$LOGNAME.log \
 	--property=StandardError=inherit \
-	"$DIR/$runscript" || { echo "Failed to start"; exit 1; }
+	"$DIR/$runscript" "$LOGNAME" || { echo "Failed to start"; exit 1; }
 
 echo "Service started. Check with"
 echo "  systemctl --user status $unitname"

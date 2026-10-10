@@ -3,13 +3,41 @@
 
 . ./config
 
+# Guest hostname (= the fstests config name in the fstests tree); also the
+# name run-fstests.sh gives its out-of-band results tarball in ~/ci-out/.
+GUESTNAME="vng-nvme-zns"
+# Optional $1: log stem (fstests-YYYY-MM-DD-HH:MM). When given, the run's
+# results.tgz is collected from ~/ci-out/ into results/<stem>.tgz next to
+# the console log. The launchers (systemd-run.sh / tmux-run.sh) pass it.
+# This runner is invoked manually (no --exec by default), so normally no
+# sidecar is ever produced and the collection below is a no-op.
+STEM="${1:-}"
+
+mkdir -p "$HOME/ci-out"
+STARTMARK=$(mktemp)
+
 # --exec "~johannes/src/ci/run-fstests.sh" \
 vng \
-	--user=root -v --name vng-nvme-zns \
+	--user=root -v --name "$GUESTNAME" \
 	-a loglevel=9 --verbose \
 	--run $KDIR \
 	--cpus=8 --memory=8G \
 	--console \
+	--rwdir="$HOME/ci-out" \
 	--qemu-opts="-device nvme,id=nvme1,serial=drive1 -drive file=img1.raw,id=nvme1,format=raw,if=none -device nvme-ns,drive=nvme1,bus=nvme1,nsid=1,zoned=true,zoned.max_active=14" \
 	--qemu-opts="-device nvme,id=nvme2,serial=drive2 -drive file=img2.raw,id=nvme2,format=raw,if=none -device nvme-ns,drive=nvme2,bus=nvme2,nsid=1,zoned=true,zoned.max_active=14" \
 	--qemu-opts="-device nvme,id=nvme3,serial=drive3 -drive file=img3.raw,id=nvme3,format=raw,if=none -device nvme-ns,drive=nvme3,bus=nvme3,nsid=1,zoned=true,zoned.max_active=14"
+
+rc=$?
+
+# Collect the guest's out-of-band results tarball, but only if this run
+# actually produced one (newer than our start marker, so a stale file from
+# an earlier run is never mistaken for this run's output).
+if [ -n "$STEM" ] && [ -f "$HOME/ci-out/$GUESTNAME.tgz" ] && \
+	[ "$HOME/ci-out/$GUESTNAME.tgz" -nt "$STARTMARK" ]; then
+	mkdir -p "$(dirname "$0")/results"
+	cp "$HOME/ci-out/$GUESTNAME.tgz" "$(dirname "$0")/results/$STEM.tgz"
+	echo "collected results/$STEM.tgz"
+fi
+rm -f "$STARTMARK"
+exit $rc

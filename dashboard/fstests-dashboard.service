@@ -1,0 +1,3 @@
+[Service]
+ExecStart=/usr/bin/python3 /home/johannes/src/ci/dashboard/fstests-dashboard.py -r /home/johannes/src/ci/results -b 0.0.0.0 -p 8080
+Restart=always
