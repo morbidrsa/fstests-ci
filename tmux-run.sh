@@ -3,7 +3,7 @@
 
 DIR=$(realpath $(dirname -- "$0"))
 
-LOGNAME="fstests-$(date +'%Y-%m-%d-%H:%M').log"
+LOGNAME="fstests-$(date +'%Y-%m-%d-%H:%M:%S').log"
 
 if [ -b /dev/zloop0 ]; then
 	runscript="vng-zloop.sh";

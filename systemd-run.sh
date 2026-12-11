@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 
 DIR=$(realpath $(dirname -- "$0"))
-LOGNAME="fstests-$(date +'%Y-%m-%d-%H:%M')"
+LOGNAME="fstests-$(date +'%Y-%m-%d-%H:%M:%S')"
 
 if [ -b /dev/zloop0 ]; then
 	runscript="vng-zloop.sh"
