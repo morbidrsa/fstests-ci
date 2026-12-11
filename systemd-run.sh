@@ -1,0 +1,40 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+
+DIR=$(realpath $(dirname -- "$0"))
+LOGNAME="fstests-$(date +'%Y-%m-%d-%H:%M')"
+
+if [ -b /dev/zloop0 ]; then
+	runscript="vng-zloop.sh"
+	unitname="vng-fstests-zloop"
+elif [ -b /dev/sda ]; then
+	runscript="vng-tcmu-runner.sh"
+	unitname="vng-fstests-tcmu"
+else
+	echo "Error: No test hardware found" >&2
+	exit 1
+fi
+
+mkdir -p "$DIR/results"
+
+echo "Starting fstests in isolated Systemd-Unit ($unitname)..."
+
+systemd-run --user \
+	--unit="$unitname" \
+	--property=WorkingDirectory="$DIR" \
+	--property=CPUWeight=20 \
+	--property=IOWeight=10 \
+	--property=MemoryMax=9G \
+	--property=StandardOutput=file:$DIR/results/$LOGNAME.log \
+	--property=StandardError=inherit \
+	"$DIR/$runscript" || { echo "Failed to start"; exit 1; }
+
+echo "Service started. Check with"
+echo "  systemctl --user status $unitname"
+echo ""
+echo "Logfile live view:"
+echo "  tail -f $DIR/results/$LOGNAME.log"
+echo ""
+echo "Cancel test:"
+echo "  systemctl --user stop $unitname"
+
