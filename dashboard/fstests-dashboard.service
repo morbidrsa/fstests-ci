@@ -1,3 +1,11 @@
+# Template for the dashboard's user service. Install with:
+#   cp dashboard/fstests-dashboard.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user restart fstests-dashboard
+#
+# %h expands to the home directory of the user running the service; this
+# assumes the repo lives at ~/src/ci (see post-receive.sh's header). If
+# your repo lives elsewhere, adjust the two paths in ExecStart below.
 [Service]
-ExecStart=/usr/bin/python3 /home/johannes/src/ci/dashboard/fstests-dashboard.py -r /home/johannes/src/ci/results -b 0.0.0.0 -p 8080
+ExecStart=/usr/bin/python3 %h/src/ci/dashboard/fstests-dashboard.py -r %h/src/ci/results -b 0.0.0.0 -p 8080
 Restart=always

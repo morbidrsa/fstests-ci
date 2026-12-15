@@ -1,2 +1,23 @@
+# kernel-ci configuration: copy to ./config and edit the paths.
+#
+# All path values must be absolute: run-fstests.sh sources this file
+# inside the guest VM as well, and the guest's environment (e.g. $HOME)
+# is not necessarily the host's.
+
+# Kernel tree that gets built and booted for the tests.
 KDIR=/home/johannes/src/linux
+
+# Branch whose pushes trigger the build+test pipeline.
 CI_BRANCH=ci
+
+# xfstests tree; the per-target TEST_DEV configs live in
+# <FSTESTS_DIR>/configs/<guest hostname>.
+FSTESTS_DIR=/home/johannes/src/fstests
+
+# Out-of-band results directory. The vng-* scripts share it with the
+# guest (--rwdir) and collect <guestname>.tgz from there into results/.
+CI_OUT=/home/johannes/ci-out
+
+# zloop backing directories (create-zloops.sh, run as root).
+# Default when unset: /var/local/zloop
+ZLOOP_DIR=/var/local/zloop
