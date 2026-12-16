@@ -120,3 +120,32 @@ details.alltests summary { user-select: none; }
 /* failed-tests table in the run detail */
 .failtable .failrow td { border-bottom: 1px solid rgba(248, 113, 113, .12); }
 .failtable .failout pre { white-space: pre-wrap; word-break: break-word; }
+
+/* failing-test frequency histogram (modal overlay, opened from the
+ * "Unique failing tests" card) */
+.card.clickable { cursor: pointer; }
+.card.clickable:hover { border-color: #475569; }
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 1000;
+  background: rgba(2, 6, 23, .72);
+  display: flex; align-items: center; justify-content: center; padding: 24px;
+}
+.modal {
+  background: #0b1220; border: 1px solid #334155; border-radius: 12px;
+  width: min(760px, 100%); max-height: 82vh;
+  display: flex; flex-direction: column;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, .5);
+}
+.modal-head { display: flex; align-items: center; gap: 12px; padding: 14px 18px; border-bottom: 1px solid #1e293b; }
+.modal-head h3 { margin: 0; font-size: 15px; }
+.modal-head .modal-sub { flex: 1; color: #64748b; font-size: 12.5px; }
+.modal-body { overflow: auto; padding: 12px 18px 18px; }
+.histrow { display: grid; grid-template-columns: minmax(90px, 170px) 1fr 44px; gap: 10px; align-items: center; padding: 3px 0; }
+.histid {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12.5px; color: #fca5a5; text-align: right;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.histbar { height: 14px; background: #1e293b; border-radius: 4px; overflow: hidden; }
+.histfill { height: 100%; min-width: 3px; background: linear-gradient(90deg, #991b1b, #ef4444); border-radius: 4px; }
+.histcount { font-size: 12.5px; color: #94a3b8; font-variant-numeric: tabular-nums; }

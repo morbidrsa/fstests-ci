@@ -508,9 +508,12 @@ function loadBody(run) {
 
 /* Escape hatch for full-text search over failed-test output (and for
  * pre-parsing everything the old way): fetch every body not yet loaded,
- * a few at a time. */
+ * a few at a time. Newest first: ids sort chronologically, so descending
+ * puts the most recent runs (and any in-progress one) at the front of the
+ * queue the 4 workers drain. */
 async function loadAllBodies() {
-  const queue = runs.filter(r => !r.bodyLoaded);
+  const queue = runs.filter(r => !r.bodyLoaded)
+    .sort((a, b) => b.id.localeCompare(a.id));
   if (!queue.length) return;
   setConn(true, `loading ${queue.length} log bodies...`);
   const workers = Array.from({ length: 4 }, async () => {
@@ -518,7 +521,7 @@ async function loadAllBodies() {
   });
   await Promise.all(workers);
   const loaded = runs.filter(r => r.bodyLoaded).length;
-  setConn(true, `${runs.length} runs shown , ${loaded} bodies loaded , auto-refresh 30s`);
+  setConn(true, `${runs.length} runs shown , ${loaded} bodies loaded , auto-refresh ${pollDelay() / 1000}s`);
   const allBtn = document.getElementById("loadAllBtn");
   if (allBtn) allBtn.classList.add("hidden");   // nothing left to fetch
 }
@@ -566,13 +569,19 @@ async function sync() {
   // expanded panels stay untouched.
   if (runs.some(r => prevRevs.get(r.fileName) !== revOf(r))) render();
   const unloaded = runs.filter(r => !r.bodyLoaded).length;
-  setConn(true, `${runs.length} runs shown ,  ${entries.length} log file${entries.length === 1 ? "" : "s"} ,  ${unloaded} bod${unloaded === 1 ? "y" : "ies"} load on demand${fetched ? ` ,  ${fetched} re-fetched` : ""} ,  auto-refresh 30s`);
+  setConn(true, `${runs.length} runs shown ,  ${entries.length} log file${entries.length === 1 ? "" : "s"} ,  ${unloaded} bod${unloaded === 1 ? "y" : "ies"} load on demand${fetched ? ` ,  ${fetched} re-fetched` : ""} ,  auto-refresh ${pollDelay() / 1000}s`);
   const allBtn = document.getElementById("loadAllBtn");
   if (allBtn) {
     allBtn.classList.toggle("hidden", !unloaded);
     allBtn.textContent = `load all ${unloaded} log bodies`;
     allBtn.title = "Fetch and parse every log body in the browser (needed for full-text search over failed-test output)";
   }
+  // Live progress: while the newest run is still in progress, make sure its
+  // body is loaded once - the changed-body re-fetch above then keeps it fresh
+  // as the log grows, and pollDelay() runs at 5s instead of 30s. The body-
+  // derived counts of an unfinished run are best effort until the run prints
+  // its own "Failed N of M" summary line.
+  if (newestRunning() && !newestRun().bodyLoaded) loadBody(newestRun());
 }
 
 function setConn(ok, msg) {
@@ -606,18 +615,11 @@ function render() {
 
   const totRan = runs.reduce((s, r) => s + (r.totalRan ?? 0), 0);
   const totFail = runs.reduce((s, r) => s + (r.failedCount ?? 0), 0);
-  const totNotRun = runs.reduce((s, r) => s + (r.notRunCount ?? 0), 0);
-  const clean = runs.filter(r => r.failedCount === 0).length;
   const overall = totRan ? ((totRan - totFail) / totRan) * 100 : 0;
   const uniqueFails = new Set(runs.flatMap(r => r.failedTests.map(t => t.id)));
   const totCrash = runs.reduce((s, r) => s + r.crashTests.length, 0);
   const totHard = runs.reduce((s, r) => s + r.crashTests.filter(t => t.crash === "crash").length, 0);
-  // Unfinished runs (no summary line) have unknown headline counts until
-  // their body is loaded; keep the cards honest about what they exclude.
-  const unknown = runs.filter(r => r.totalRan == null).length;
-  const unkHint = unknown
-    ? ` <span style="font-size:12px;color:#94a3b8" title="${unknown} run(s) never printed a summary line (unfinished); their counts stay unknown until the log body is loaded">+${unknown}?</span>`
-    : "";
+  // Crash detection needs the log body; unloaded bodies contribute nothing.
   const anyUnloaded = runs.some(r => !r.bodyLoaded);
   const crashHint = anyUnloaded
     ? ` <span style="font-size:12px;color:#94a3b8" title="crash detection needs the log body; unloaded bodies contribute nothing yet">+?</span>`
@@ -625,12 +627,10 @@ function render() {
 
   document.getElementById("cards").innerHTML = `
     <div class="card"><div class="label">Runs loaded</div><div class="value mid">${runs.length}</div></div>
-    <div class="card"><div class="label">Tests executed</div><div class="value">${fmt(totRan)}${unkHint}</div></div>
-    <div class="card"><div class="label">Failed</div><div class="value ${totFail ? "bad" : "ok"}">${fmt(totFail)}${unkHint}</div></div>
-    <div class="card"><div class="label">Not run (skipped)</div><div class="value">${fmt(totNotRun)}${unkHint}</div></div>
     <div class="card"><div class="label">Overall pass rate</div><div class="value ${pctCls(overall)}">${overall.toFixed(1)}%</div></div>
-    <div class="card"><div class="label">Unique failing tests</div><div class="value ${uniqueFails.size ? "bad" : "ok"}">${uniqueFails.size}</div></div>
+    <div class="card clickable" id="uniqFailCard" title="Click for a histogram: which tests fail, and in how many runs (current filter)"><div class="label">Unique failing tests</div><div class="value ${uniqueFails.size ? "bad" : "ok"}">${uniqueFails.size}</div></div>
     <div class="card"><div class="label">Kernel splats / crashes</div><div class="value ${totHard ? "bad" : ""}" style="${totCrash && !totHard ? "color:#fbbf24" : (totCrash ? "" : "color:#4ade80")}">${totCrash}${totHard ? ` <span style="font-size:14px;color:#f87171">(${totHard} hard)</span>` : ""}${crashHint}</div></div>`;
+  document.getElementById("uniqFailCard").addEventListener("click", openFailFreqModal);
 
   drawTrend(filteredRuns());
   renderRuns();
@@ -901,5 +901,84 @@ function esc(s) {
 ["search", "statusFilter", "sortSel"].forEach(id =>
   document.getElementById(id).addEventListener("input", () => { drawTrend(filteredRuns()); renderRuns(); }));
 
-sync();
-setInterval(sync, 30000);
+/* ------------------------------------------------------------------ *
+ * Failing-test frequency histogram (modal overlay)
+ *
+ * Opened by clicking the "Unique failing tests" card. Counts, per test
+ * id, how many of the currently filtered runs failed it, so the persistent
+ * failures stand out at the top. The failing-test ids come from the
+ * /api/logs entries (finished runs) and parsed bodies (loaded runs), so no
+ * body fetching is needed to populate it. Dependency-free horizontal bars;
+ * the content is built once per open - live-refreshing it under the user's
+ * scroll position would be worse than a stable view (close and reopen).
+ * ------------------------------------------------------------------ */
+let failModalEl = null;
+
+function closeFailModal() {
+  if (!failModalEl) return;
+  failModalEl.remove();
+  failModalEl = null;
+}
+
+function openFailFreqModal() {
+  closeFailModal();
+  const list = filteredRuns();
+  const freq = new Map();
+  for (const r of list)
+    for (const t of r.failedTests)
+      freq.set(t.id, (freq.get(t.id) || 0) + 1);
+  const entries = [...freq.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const max = entries.length ? entries[0][1] : 0;
+  const rows = entries.length
+    ? entries.map(([id, n]) => `
+        <div class="histrow" title="${esc(id)} failed in ${n} of the ${list.length} filtered run(s)">
+          <span class="histid">${esc(id)}</span>
+          <div class="histbar"><div class="histfill" style="width:${(n / max * 100).toFixed(1)}%"></div></div>
+          <span class="histcount">${n}</span>
+        </div>`).join("")
+    : `<div class="empty">no failing tests in the current filter</div>`;
+  failModalEl = document.createElement("div");
+  failModalEl.className = "modal-backdrop";
+  failModalEl.innerHTML = `
+    <div class="modal" role="dialog" aria-label="Failing tests by frequency">
+      <div class="modal-head">
+        <h3>Failing tests by frequency</h3>
+        <span class="modal-sub">${entries.length} unique failing test(s) across the ${list.length} run(s) matching the current filter</span>
+        <button class="btn secondary" id="failModalClose">close</button>
+      </div>
+      <div class="modal-body">${rows}</div>
+    </div>`;
+  // Click on the backdrop (but not inside the panel) closes the modal.
+  failModalEl.addEventListener("click", ev => { if (ev.target === failModalEl) closeFailModal(); });
+  failModalEl.querySelector("#failModalClose").addEventListener("click", closeFailModal);
+  document.body.appendChild(failModalEl);
+}
+
+document.addEventListener("keydown", ev => { if (ev.key === "Escape") closeFailModal(); });
+
+/* ------------------------------------------------------------------ *
+ * Adaptive polling
+ *
+ * 5s while the newest run is still in progress (unfinished log, touched
+ * recently - the same condition as the hourglass badge), 30s otherwise.
+ * A self-rescheduling setTimeout instead of setInterval so the delay is
+ * re-evaluated after every sync: a run finishing, or a new run starting,
+ * flips the cadence on the next tick. While running fast, sync() also
+ * keeps the newest run's body loaded so its counts stream live.
+ * ------------------------------------------------------------------ */
+const newestRun = () => runs.length ? runs[runs.length - 1] : null;
+const newestRunning = () => {
+  const nr = newestRun();
+  return !!(nr && nr.unfinished && unfinishedKind(nr) === "running");
+};
+function pollDelay() { return newestRunning() ? 5000 : 30000; }
+let pollTimer = null;
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    try { await sync(); } catch (e) { /* keep polling, like the old setInterval */ }
+    schedulePoll();
+  }, pollDelay());
+}
+
+sync().catch(() => {}).then(schedulePoll);
