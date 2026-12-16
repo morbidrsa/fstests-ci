@@ -6,12 +6,15 @@
 # is visible at the same path; source the config from next to this script
 # (the guest's cwd is not the repo root). Config path values must be
 # absolute: the guest's environment (e.g. $HOME) is not the host's.
-
-CI_DIR=$(cd "$(dirname -- "$0")" && pwd)
+#
+# Location-independent: resolves the config via $0 (through any symlink),
+# so it also works invoked from an arbitrary cwd.
+CI_DIR=$(dirname -- "$(realpath -- "$0")")
 . "$CI_DIR/config"
 
 : "${FSTESTS_DIR:?set FSTESTS_DIR in $CI_DIR/config}"
 : "${CI_OUT:?set CI_OUT in $CI_DIR/config}"
+: "${KDIR:?set KDIR in $CI_DIR/config}"
 
 DIR="/tmp/"
 MKFS="mkfs.btrfs -f"
@@ -21,10 +24,32 @@ TESTDEV="$(grep TEST_DEV $HOSTCONF | cut -d '=' -f 2)"
 mkdir -p $DIR/{test,scratch,results}
 $MKFS $TESTDEV
 
+# Snapshot the booted kernel's vmlinux BEFORE ./check starts: every later
+# push rebuilds $KDIR in place, so a mid-run rebuild would otherwise swap
+# the binary that this run's tarball records. crash-dump/drgn/addr2line
+# sessions need the exact tested binary later. $KDIR resolves inside the
+# guest unchanged (virtme-ng shares the host filesystem).
+VMLINUX_SNAP=""
+if [ -f "$KDIR/vmlinux" ]; then
+	VMLINUX_SNAP="$DIR/vmlinux-snapshot"
+	mkdir -p "$VMLINUX_SNAP"
+	cp "$KDIR/vmlinux" "$VMLINUX_SNAP/vmlinux"
+else
+	echo "WARNING: $KDIR/vmlinux not found; results.tgz carries no vmlinux" >&2
+fi
+
 cd $FSTESTS_DIR
 ./check -x raid
 
-tar -cvzf results.tgz results/
+# Archive the run's results alongside the snapshotted vmlinux (member
+# name "vmlinux"). Note the size: vmlinux is hundreds of MB, so
+# results.tgz - and the console base64 fallback below - grow accordingly.
+if [ -n "$VMLINUX_SNAP" ]; then
+	tar -cvzf results.tgz results/ -C "$VMLINUX_SNAP" vmlinux
+	rm -rf "$VMLINUX_SNAP"
+else
+	tar -cvzf results.tgz results/
+fi
 sync
 
 # Primary transfer is out-of-band: the vng runner shares the CI_OUT

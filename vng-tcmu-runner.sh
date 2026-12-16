@@ -1,13 +1,14 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
 
-. ./config
-: "${CI_OUT:?set CI_OUT in ./config}"
+# Where this repo lives: resolve this script's real path first, so it works
+# from any cwd, including through a symlink in $PATH. The guest shares the
+# host's filesystem, so the absolute path handed to --exec below resolves
+# inside the guest too - no ~user-style guest paths needed.
+CI_DIR=$(dirname -- "$(realpath -- "$0")")
 
-# Where this repo lives. The guest shares the host's filesystem, so the
-# absolute path handed to --exec below resolves inside the guest too -
-# no ~user-style guest paths needed.
-CI_DIR=$(cd "$(dirname -- "$0")" && pwd)
+. "$CI_DIR/config"
+: "${CI_OUT:?set CI_OUT in $CI_DIR/config}"
 
 # Guest hostname (= the fstests config name in the fstests tree); also the
 # name run-fstests.sh gives its out-of-band results tarball in $CI_OUT.
@@ -40,8 +41,8 @@ rc=$?
 # an earlier run is never mistaken for this run's output).
 if [ -n "$STEM" ] && [ -f "$CI_OUT/$GUESTNAME.tgz" ] && \
 	[ "$CI_OUT/$GUESTNAME.tgz" -nt "$STARTMARK" ]; then
-	mkdir -p "$(dirname "$0")/results"
-	cp "$CI_OUT/$GUESTNAME.tgz" "$(dirname "$0")/results/$STEM.tgz"
+	mkdir -p "$CI_DIR/results"
+	cp "$CI_OUT/$GUESTNAME.tgz" "$CI_DIR/results/$STEM.tgz"
 	echo "collected results/$STEM.tgz"
 fi
 rm -f "$STARTMARK"

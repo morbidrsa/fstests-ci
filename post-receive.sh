@@ -12,10 +12,12 @@
 # Pushing to KDIR's currently checked-out branch needs:
 #   git -C $KDIR config receive.denyCurrentBranch updateInstead
 #
-# Only pushes to CI_BRANCH (see ./config) trigger a build+run. The pipeline
-# is detached so the push returns immediately; output goes to results/.
+# Only pushes to CI_BRANCH (see config next to this script) trigger a
+# build+run. The pipeline is detached so the push returns immediately;
+# output goes to results/. Location-independent: resolves its real path
+# through the hooks symlink, so it works from any cwd.
 
-CI_DIR=$(realpath "$(dirname -- "$0")")
+CI_DIR=$(dirname -- "$(realpath -- "$0")")
 
 # git points GIT_DIR at the repo being pushed to. Remember it (that is where
 # the new objects live), then drop it so our own git commands act on KDIR.

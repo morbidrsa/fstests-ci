@@ -1,7 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
+#
+# Location-independent: resolve this script's real path first, so it (and
+# the vng-* script it launches) works from any cwd, including through a
+# symlink in $PATH (e.g. ln -s ~/src/ci/tmux-run.sh ~/bin/ci-fstests).
 
-DIR=$(realpath $(dirname -- "$0"))
+DIR=$(dirname -- "$(realpath -- "$0")")
+mkdir -p "$DIR/results"
 
 LOGNAME="fstests-$(date +'%Y-%m-%d-%H:%M:%S').log"
 
