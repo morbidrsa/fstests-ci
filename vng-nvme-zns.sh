@@ -23,6 +23,13 @@ STEM="${1:-}"
 mkdir -p "$CI_OUT"
 STARTMARK=$(mktemp)
 
+# Record the exact commit whose kernel is about to be booted: the console log
+# is the run's durable record, and a mid-run push rebuilds $KDIR in place, so
+# capture the ref now. The dashboard parses this line to tie the run to the
+# tree state, and the RCA integration analyzes exactly this ref (--branch).
+KC=$(git -C "$KDIR" rev-parse HEAD 2>/dev/null || echo unknown)
+echo "--- KERNEL-COMMIT: $KC ---"
+
 # --exec "$CI_DIR/run-fstests.sh" \
 vng \
 	--user=root -v --name "$GUESTNAME" \
