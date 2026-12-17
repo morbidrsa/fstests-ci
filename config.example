@@ -21,3 +21,23 @@ CI_OUT=/home/johannes/ci-out
 # zloop backing directories (create-zloops.sh, run as root).
 # Default when unset: /var/local/zloop
 ZLOOP_DIR=/var/local/zloop
+
+# --- kernel-bug-rca integration (dashboard server) ---
+# Shared secret for POST /api/rca (X-RCA-Token header). Empty = the RCA
+# feature is disabled (fail-closed). Read once at server start: restart
+# fstests-dashboard after changing any RCA_* knob.
+RCA_TOKEN=
+# The RCA tool: a local, owned copy lives at dashboard/kernel_bug_rca.py
+# (RCA_SCRIPT overrides; default is that copy). Driven as a subprocess.
+# RCA_BACKEND: ollama | vllm | mistral | claude.
+RCA_SCRIPT=/home/johannes/src/ci/dashboard/kernel_bug_rca.py
+RCA_BACKEND=ollama
+# Per-LLM-call HTTP timeout in seconds (forwarded as KERNEL_RCA_TIMEOUT).
+# Empty = the tool's own default of 240. Local decode of the triage prompt
+# measured 8-15 min on this box, so 240 is too small: keep this >= 1200.
+RCA_TIMEOUT=1200
+# Model for the backend (the tool's own default qwen3:32b is not pulled
+# on this box; qwen4:35b-a3b is).
+RCA_MODEL=qwen4:35b-a3b
+# Extra argv for the tool, shlex-split, e.g.:
+# RCA_EXTRA_ARGS=--no-json-mode --skills /path/to/skills

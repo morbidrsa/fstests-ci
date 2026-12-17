@@ -312,6 +312,7 @@ function stubFromEntry(e) {
     id: idOf(e.name),
     fstyp: e.fstyp || "unknown",
     platform: "", kernel: "", mkfs: "", mountOpts: "",
+    kernelCommit: e.kernelCommit || null,
     sections: [], groups: [],
     tests: new Map(), notRunIds: new Set(),
     passedCount: passed, failedCount: failed, notRunCount: nr,
@@ -344,6 +345,9 @@ function updateStub(r, e) {
   r.size = e.size;
   r.fileMtime = e.mtime;
   r.sidecarBytes = e.sidecarBytes ?? null;
+  // The server parses the --- KERNEL-COMMIT --- marker host-side, so the
+  // record carries it even before (or without) a body fetch.
+  r.kernelCommit = e.kernelCommit || null;
   if (r.bodyLoaded) return;
   const s = stubFromEntry(e);
   r.passedCount = s.passedCount;
@@ -394,6 +398,287 @@ let connected = false;
 const dashEl = document.getElementById("dashboard");
 const offEl  = document.getElementById("offline");
 const connEl = document.getElementById("conn");
+
+/* ------------------------------------------------------------------ *
+ * RCA integration (kernel-bug-rca)
+ *
+ * The server injects the shared secret into index.html
+ * (<meta name="rca-token">). Empty means the server has the feature
+ * disabled (RCA_TOKEN unset in the repo config) - the client then
+ * renders no RCA controls at all (fail-closed). Jobs are user-triggered
+ * per finished run, one at a time (server-enforced single slot); their
+ * states live in rcaJobs, refreshed on every sync(). The modal renders
+ * the tool's --json-out artifact (triage / evidence / root cause).
+ * ------------------------------------------------------------------ */
+const RCA_TOKEN = (() => {
+  try {
+    const m = document.querySelector('meta[name="rca-token"]');
+    return m && m.content ? m.content : "";
+  } catch (e) { return ""; }
+})();
+const RCA_ENABLED = RCA_TOKEN !== "";
+let rcaJobs = new Map();   // fileName -> {name, state, exit, started, ended, mdBytes, jsonBytes}
+let rcaModalStem = null;   // fileName of the run whose RCA modal is open
+let rcaModalDoc = null;    // parsed .json artifact of the open modal
+let rcaModalErr = null;    // artifact fetch error of the open modal
+let rcaModalEl = null;
+
+const rcaRunning = () => {
+  for (const j of rcaJobs.values()) if (j.state === "running") return true;
+  return false;
+};
+
+async function rcaPost(path, fileName) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-RCA-Token": RCA_TOKEN },
+    body: JSON.stringify({ name: fileName }),
+  });
+  let body = null;
+  try { body = await res.json(); } catch (e) { /* non-JSON error body */ }
+  if (!res.ok) throw new Error((body && body.error) || ("HTTP " + res.status));
+  return body;
+}
+
+/* Start an analysis job for one finished run. Optimistically marks it
+ * running; the next sync() replaces that with the server's truth. Errors
+ * surface on the status line (they get overwritten by the next sync). */
+async function rcaStart(fileName) {
+  try {
+    await rcaPost("/api/rca", fileName);
+    rcaJobs.set(fileName, { name: fileName, state: "running", exit: null,
+                            started: Date.now() / 1000, ended: null });
+    render();
+  } catch (e) {
+    setConn(true, "RCA start failed: " + e.message);
+  }
+}
+
+async function rcaCancel(fileName) {
+  try {
+    await rcaPost("/api/rca/cancel", fileName);
+  } catch (e) {
+    setConn(true, "RCA cancel failed: " + e.message);
+  }
+  await syncRcaJobs();
+  render();
+}
+
+/* Refresh job states from the server; returns true when something
+ * changed (the caller re-renders the table then). An open modal follows
+ * its job's state: running -> done pulls the JSON artifact, other
+ * transitions just re-render the shell. */
+async function syncRcaJobs() {
+  let jobs;
+  try {
+    const res = await fetch("/api/rca");
+    if (!res.ok) throw new Error("API " + res.status);
+    jobs = await res.json();
+  } catch (e) {
+    return false;   // server without the RCA routes: leave things as-is
+  }
+  const next = new Map(jobs.map(j => [j.name, j]));
+  let changed = next.size !== rcaJobs.size;
+  if (!changed) {
+    for (const [k, j] of next) {
+      const old = rcaJobs.get(k);
+      if (!old || old.state !== j.state || old.exit !== j.exit) { changed = true; break; }
+    }
+  }
+  rcaJobs = next;
+  if (!changed) return false;
+  if (rcaModalStem) {
+    const j = rcaJobs.get(rcaModalStem);
+    if (j && j.state === "done") loadRcaModalDoc(rcaModalStem, true);
+    else renderRcaModal();
+  }
+  return true;
+}
+
+/* Per-run row control: one small pill whose face follows the job state.
+ * Rendered empty when the page carries no token (fail-closed). */
+function rcaCellHtml(r) {
+  if (!RCA_ENABLED) return "";
+  const j = rcaJobs.get(r.fileName);
+  const state = j ? j.state : null;
+  if (state === "running") {
+    const el = j.started ? Math.max(0, Math.round(Date.now() / 1000 - j.started)) : null;
+    return ` <button class="rca-btn running" title="RCA analysis running${el != null ? " for " + el + "s" : ""} - click to view progress / cancel">&#9203; RCA</button>`;
+  }
+  if (state === "done")
+    return ` <button class="rca-btn done" title="RCA analysis done - click to view">&#10003; RCA</button>`;
+  if (state === "failed" || state === "canceled")
+    return ` <button class="rca-btn failed" title="RCA ${state}${j && j.exit != null ? " (exit " + j.exit + ")" : ""} - click for details / retry">&#10007; RCA</button>`;
+  if (r.unfinished)
+    return ` <button class="rca-btn" disabled title="the run has not finished yet (no summary line) - nothing to analyze">&#9655; RCA</button>`;
+  return ` <button class="rca-btn" title="run kernel-bug-rca root-cause analysis on this run">&#9655; RCA</button>`;
+}
+
+function openRcaModal(fileName) {
+  closeRcaModal();
+  rcaModalStem = fileName;
+  rcaModalDoc = null;
+  rcaModalErr = null;
+  renderRcaModal();
+  const j = rcaJobs.get(fileName);
+  if (!j || j.state === "done") loadRcaModalDoc(fileName, true);
+}
+
+function closeRcaModal() {
+  if (rcaModalEl) { rcaModalEl.remove(); rcaModalEl = null; }
+  rcaModalStem = null; rcaModalDoc = null; rcaModalErr = null;
+}
+
+/* Fetch the tool's --json-out artifact for the open modal. force=true
+ * re-fetches even when a document is already held (state transition). */
+async function loadRcaModalDoc(fileName, force) {
+  if (!force && rcaModalDoc) return;
+  rcaModalErr = null;
+  try {
+    const res = await fetch("/rca/" +
+      encodeURIComponent(fileName.replace(/\.log$/i, "") + ".json"));
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    rcaModalDoc = await res.json();
+  } catch (e) {
+    rcaModalErr = String((e && e.message) || e);
+    rcaModalDoc = null;
+  }
+  renderRcaModal();
+}
+
+/* Render arbitrary JSON values from the tool's artifact defensively:
+ * the LLM controls the shapes, so arrays/objects/strings all get a
+ * sensible face and nothing is ever injected as HTML unescaped. */
+function rcaRenderVal(v) {
+  if (v == null || v === "") return `<span style="color:#475569">(none)</span>`;
+  if (Array.isArray(v)) {
+    if (!v.length) return `<span style="color:#475569">(empty)</span>`;
+    return `<ul class="rca-list">${v.map(rcaRenderVal).join("")}</ul>`;
+  }
+  if (typeof v === "object") {
+    return `<ul class="rca-list">${Object.entries(v).map(([k, x]) =>
+      `<li><b>${esc(k)}</b>: ${rcaRenderVal(x)}</li>`).join("")}</ul>`;
+  }
+  return `<span class="rca-text">${esc(String(v))}</span>`;
+}
+
+/* Structured body of a finished analysis, from the --json-out document
+ * {report, triage, context, rca}. Long/expendable parts live in collapsed
+ * <details>; the root-cause section is open by default. */
+function rcaDocBody(doc) {
+  const triage = doc.triage || {};
+  const ctx = doc.context || {};
+  const rca = doc.rca || {};
+  const sec = (title, inner, open) =>
+    `<details class="rca-sec"${open ? " open" : ""}><summary>${esc(title)}</summary>${inner}</details>`;
+  const lbl = t => `<p style="color:#64748b;font-size:12px;margin:8px 0 2px">${esc(t)}</p>`;
+  const list = items => (items && items.length)
+    ? `<ul class="rca-list">${items.map(rcaRenderVal).join("")}</ul>`
+    : `<p style="color:#475569;font-size:12.5px">(none)</p>`;
+  const kv = pairs => {
+    const rows = pairs.filter(([, v]) => v != null && v !== "" &&
+                                         !(Array.isArray(v) && !v.length));
+    return rows.length ? `<table class="rca-kv">${rows.map(([k, v]) =>
+      `<tr><td>${esc(k)}</td><td>${rcaRenderVal(v)}</td></tr>`).join("")}</table>` : "";
+  };
+  let out = "";
+  out += sec("Triage",
+    kv([["subsystem", triage.subsystem], ["severity", triage.severity],
+        ["crash type", triage.crash_type], ["reproducible", triage.reproducible],
+        ["first bad version", triage.first_bad_version],
+        ["crash signature", triage.crash_signature]]) +
+    (triage.summary ? `<p class="rca-text">${esc(triage.summary)}</p>` : "") +
+    lbl("stack frames") + list(triage.stack_frames) +
+    lbl("skills applied") + list(triage.applicable_skills) +
+    lbl("questions") + list(triage.questions) +
+    lbl("search hints") + list(triage.search_hints),
+    true);
+  out += sec("Evidence" + (ctx._tool_calls && ctx._tool_calls.length
+                             ? ` (${ctx._tool_calls.length} tool calls)` : ""),
+    list(ctx.evidence) + lbl("suspect commits") + list(ctx.suspect_commits));
+  out += sec("Root cause",
+    `<p><span class="badge ${rca.confidence === "high" ? "ok" : (rca.confidence === "low" ? "bad" : "warn")}">confidence: ${esc(rca.confidence || "?")}</span></p>` +
+    (rca.root_cause ? `<p class="rca-text">${esc(rca.root_cause)}</p>` : "") +
+    lbl("failure chain") + list(rca.failure_chain) +
+    kv([["code path", rca.code_path], ["regression", rca.is_regression],
+        ["known issue", rca.known_issue]]) +
+    lbl("culprit commits") + list(rca.culprit_commits),
+    true);
+  out += sec("Proposed fix",
+    (rca.proposed_fix ? `<p class="rca-text">${esc(rca.proposed_fix)}</p>` : "") +
+    (rca.proposed_patch_sketch
+      ? `<details class="rca-sec"><summary>patch sketch</summary><pre class="rca-text">${esc(rca.proposed_patch_sketch)}</pre></details>`
+      : "") +
+    lbl("workarounds") + list(rca.workarounds) +
+    lbl("missing info") + list(rca.missing_info));
+  // rca.reply_draft exists in the tool's JSON but is deliberately not
+  // rendered: a mailing-list reply draft is useless for CI-run analysis.
+  return out;
+}
+
+function renderRcaModal() {
+  if (!rcaModalStem) return;
+  // Replace in place: re-renders (doc load, job-state change, poll tick)
+  // rebuild the backdrop from scratch; without removing the previous one
+  // it stays in the DOM as an orphaned full-screen overlay - closing the
+  // top one then exposes it and the page is stuck until reload.
+  if (rcaModalEl) rcaModalEl.remove();
+  const j = rcaJobs.get(rcaModalStem) || null;
+  const state = j ? j.state : "unknown";
+  const stem = rcaModalStem.replace(/\.log$/i, "");
+  const run = runs.find(r => r.fileName === rcaModalStem);
+  const art = ext => `<a href="/rca/${encodeURIComponent(stem + "." + ext)}" target="_blank" rel="noopener" style="text-decoration:none">.${esc(ext)}</a>`;
+  let body = "";
+  if (state === "running") {
+    const el = j.started ? Math.max(0, Math.round(Date.now() / 1000 - j.started)) : null;
+    body = `<p>Analysis running${el != null ? ` for <b>${el}s</b>` : ""} - kernel_bug_rca.py works through triage &rarr; evidence &rarr; root cause against the kernel tree (a cold model load takes minutes).</p>
+      <p>Live progress: ${art("llm.log")} &nbsp;&middot;&nbsp; extracted input: ${art("report.txt")}</p>
+      <button class="btn secondary" id="rcaModalCancel">cancel</button>`;
+  } else if (state === "failed" || state === "canceled") {
+    body = `<p><span class="badge ${state === "failed" ? "bad" : "warn"}">${state}</span>${j && j.exit != null ? ` &nbsp;exit code ${j.exit}` : ""}</p>
+      <p>The tool's progress log is where to look: ${art("llm.log")}${j && j.mdBytes ? ` &nbsp;&middot;&nbsp; partial report: ${art("md")}` : ""}</p>
+      <button class="btn secondary" id="rcaModalRetry">run again</button>`;
+  } else if (state === "done") {
+    if (rcaModalErr) {
+      body = `<p><span class="badge bad">could not load the analysis JSON: ${esc(rcaModalErr)}</span></p>
+        <p>Raw artifacts: ${art("md")} &nbsp;&middot;&nbsp; ${art("json")} &nbsp;&middot;&nbsp; ${art("report.txt")} &nbsp;&middot;&nbsp; ${art("llm.log")}</p>`;
+    } else if (!rcaModalDoc) {
+      body = `<p>&#9203; loading analysis&hellip;</p>`;
+    } else {
+      body = rcaDocBody(rcaModalDoc) +
+        `<p style="margin-top:12px;color:#64748b;font-size:12px">raw artifacts: ${art("md")} &nbsp;&middot;&nbsp; ${art("json")} &nbsp;&middot;&nbsp; ${art("report.txt")} &nbsp;&middot;&nbsp; ${art("llm.log")}</p>`;
+    }
+  } else {
+    body = `<p>No RCA job record for this run.</p>`;
+  }
+  const badge = state === "done" ? `<span class="badge ok">done</span>`
+    : state === "running" ? `<span class="badge mid">&#9203; running</span>`
+    : state === "failed" ? `<span class="badge bad">failed${j && j.exit != null ? " (exit " + j.exit + ")" : ""}</span>`
+    : state === "canceled" ? `<span class="badge warn">canceled</span>`
+    : `<span class="badge warn">no job record</span>`;
+  const sub = [badge];
+  if (run && run.kernelCommit) sub.push(`<span class="mono">kernel ${esc(run.kernelCommit)}</span>`);
+  if (run) sub.push(`<span>${esc(run.fstyp)}</span>`);
+  rcaModalEl = document.createElement("div");
+  rcaModalEl.className = "modal-backdrop";
+  rcaModalEl.innerHTML = `
+    <div class="modal wide" role="dialog" aria-label="RCA analysis">
+      <div class="modal-head">
+        <h3>RCA - ${esc(run ? run.id : stem)}</h3>
+        <span class="modal-sub">${sub.join(" &nbsp;&middot;&nbsp; ")}</span>
+        <button class="btn secondary" id="rcaModalClose">close</button>
+      </div>
+      <div class="modal-body">${body}</div>
+    </div>`;
+  // Click on the backdrop (but not inside the panel) closes the modal.
+  rcaModalEl.addEventListener("click", ev => { if (ev.target === rcaModalEl) closeRcaModal(); });
+  rcaModalEl.querySelector("#rcaModalClose").addEventListener("click", closeRcaModal);
+  const cancelBtn = rcaModalEl.querySelector("#rcaModalCancel");
+  if (cancelBtn) cancelBtn.addEventListener("click", () => rcaCancel(rcaModalStem));
+  const retryBtn = rcaModalEl.querySelector("#rcaModalRetry");
+  if (retryBtn) retryBtn.addEventListener("click", () => rcaStart(rcaModalStem));
+  document.body.appendChild(rcaModalEl);
+}
 
 /* Fetch one log body and turn it into a run record. Self-checks against
  * ground truth, so a truncated or stale body can never silently stick:
@@ -564,10 +849,20 @@ async function sync() {
     runs = [...seen.values()].sort((a, b) => (a.id < b.id ? -1 : 1));
     fetched = parsed.length;
   }
+  // 3) RCA job states (only when the page carries a token - a disabled
+  //    page never calls the route). State changes re-render the table so
+  //    the per-run buttons follow the jobs; an open modal refreshes via
+  //    syncRcaJobs()/loadRcaModalDoc(). While a job runs, the 5s cadence
+  //    below keeps its elapsed time fresh in the modal.
+  let rcaChanged = false;
+  if (RCA_ENABLED) {
+    rcaChanged = await syncRcaJobs();
+    if (rcaModalStem && rcaRunning()) renderRcaModal();
+  }
   // Re-render only if some run's visible numbers actually moved;
   // in-progress runs re-fetch every poll, but unless a test finished,
   // expanded panels stay untouched.
-  if (runs.some(r => prevRevs.get(r.fileName) !== revOf(r))) render();
+  if (runs.some(r => prevRevs.get(r.fileName) !== revOf(r)) || rcaChanged) render();
   const unloaded = runs.filter(r => !r.bodyLoaded).length;
   setConn(true, `${runs.length} runs shown ,  ${entries.length} log file${entries.length === 1 ? "" : "s"} ,  ${unloaded} bod${unloaded === 1 ? "y" : "ies"} load on demand${fetched ? ` ,  ${fetched} re-fetched` : ""} ,  auto-refresh ${pollDelay() / 1000}s`);
   const allBtn = document.getElementById("loadAllBtn");
@@ -643,7 +938,7 @@ function filteredRuns() {
     if (st === "clean" && r.failedCount > 0) return false;
     if (st === "failed" && r.failedCount === 0) return false;
     if (q) {
-      const hay = `${r.id} ${r.fstyp} ${r.sections.join(" ")} ${r.fileName}`.toLowerCase();
+      const hay = `${r.id} ${r.fstyp} ${r.sections.join(" ")} ${r.fileName} ${r.kernelCommit || ""}`.toLowerCase();
       const inFail = r.failedTests.some(t =>
         `${t.id} ${t.output.join("\n")}`.toLowerCase().includes(q));
       if (!hay.includes(q) && !inFail) return false;
@@ -699,7 +994,7 @@ function renderRuns() {
     const bar = !known ? unk : `<div class="bar" title="${r.passedCount} passed, ${r.failedCount} failed, ${r.notRunCount} not run">
       <div class="p" style="width:${pp}%"></div><div class="f" style="width:${fp}%"></div><div class="n" style="width:${np}%"></div></div>`;
     return `<tr class="runrow" data-run="${encodeURIComponent(r.fileName)}">
-      <td class="datecell">${r.id}${r.parseSuspect ? ` <span class="badge warn" title="parsed counts don't match the log's own summary line - re-fetching every poll">&#9888;</span>` : ""}${r.unfinished ? unfinishedBadge(r) : ""}${(r.assetB64 || r.assetBytes != null) ? ` <a href="#" class="asset-dl" title="download results.tgz (${fmt(r.assetBytes ?? 0)} bytes) embedded in this log - decoded in your browser" style="text-decoration:none">&#128206;</a>` : (r.sidecarBytes != null ? ` <a href="/logs/${encodeURIComponent(r.fileName.replace(/\.log$/i, ""))}.tgz" download class="asset-dl" title="download results.tgz (${fmt(r.sidecarBytes)} bytes) - out-of-band sidecar file" style="text-decoration:none">&#128206;</a>` : "")}</td>
+      <td class="datecell">${r.id}${r.parseSuspect ? ` <span class="badge warn" title="parsed counts don't match the log's own summary line - re-fetching every poll">&#9888;</span>` : ""}${r.unfinished ? unfinishedBadge(r) : ""}${(r.assetB64 || r.assetBytes != null) ? ` <a href="#" class="asset-dl" title="download results.tgz (${fmt(r.assetBytes ?? 0)} bytes) embedded in this log - decoded in your browser" style="text-decoration:none">&#128206;</a>` : (r.sidecarBytes != null ? ` <a href="/logs/${encodeURIComponent(r.fileName.replace(/\.log$/i, ""))}.tgz" download class="asset-dl" title="download results.tgz (${fmt(r.sidecarBytes)} bytes) - out-of-band sidecar file" style="text-decoration:none">&#128206;</a>` : "")}${rcaCellHtml(r)}</td>
       <td class="mono">${esc(r.fstyp)}</td>
       <td>${bar}</td>
       <td>${known ? fmt(r.totalRan) : unk}</td>
@@ -763,6 +1058,20 @@ function renderRuns() {
       // toggling on the same click.
       clip.addEventListener("click", ev => ev.stopPropagation());
     }
+    // RCA control (only rendered when the page carries a token). Its face
+    // follows the job state: no job -> start one; any job state -> open
+    // the modal (which carries cancel/retry). stopPropagation so the row
+    // toggle doesn't fire.
+    tr.querySelectorAll(".rca-btn").forEach(btn => {
+      btn.addEventListener("click", async ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (btn.disabled) return;
+        const fileName = decodeURIComponent(tr.dataset.run);
+        if (rcaJobs.get(fileName)) openRcaModal(fileName);
+        else rcaStart(fileName);
+      });
+    });
   });
 
   // Restore the detail panel the user had open (state-surviving refresh).
@@ -833,7 +1142,7 @@ function toggleDetail(tr, run, forceOpen) {
     <div class="meta">
       <b>File:</b> ${esc(run.fileName)} &nbsp; <b>FSTYP:</b> ${esc(run.fstyp)} &nbsp;
       ${run.platform ? `<b>Platform:</b> ${esc(run.platform)} &nbsp;` : ""}
-      ${run.kernel ? `<b>Kernel:</b> ${esc(run.kernel)}` : ""}<br>
+      ${run.kernel ? `<b>Kernel:</b> ${esc(run.kernel)}` : ""}${run.kernelCommit ? ` &nbsp; <b>Kernel commit:</b> <code>${esc(run.kernelCommit)}</code>` : ""}<br>
       ${run.mkfs ? `<b>MKFS_OPTIONS:</b> ${esc(run.mkfs)}<br>` : ""}
       ${run.mountOpts ? `<b>MOUNT_OPTIONS:</b> ${esc(run.mountOpts)}<br>` : ""}
       <b>Executed:</b> ${fmt(run.totalRan)} (${run.passedCount} passed, ${run.failedCount} failed) &nbsp;
@@ -954,7 +1263,7 @@ function openFailFreqModal() {
   document.body.appendChild(failModalEl);
 }
 
-document.addEventListener("keydown", ev => { if (ev.key === "Escape") closeFailModal(); });
+document.addEventListener("keydown", ev => { if (ev.key === "Escape") { closeFailModal(); closeRcaModal(); } });
 
 /* ------------------------------------------------------------------ *
  * Adaptive polling
@@ -971,7 +1280,7 @@ const newestRunning = () => {
   const nr = newestRun();
   return !!(nr && nr.unfinished && unfinishedKind(nr) === "running");
 };
-function pollDelay() { return newestRunning() ? 5000 : 30000; }
+function pollDelay() { return (newestRunning() || rcaRunning()) ? 5000 : 30000; }
 let pollTimer = null;
 function schedulePoll() {
   clearTimeout(pollTimer);

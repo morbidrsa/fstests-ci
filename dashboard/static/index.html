@@ -4,6 +4,10 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<!-- The server replaces __RCA_TOKEN__ with the configured shared secret;
+     empty = the RCA feature is disabled and app.js renders no RCA
+     controls (fail-closed). -->
+<meta name="rca-token" content="__RCA_TOKEN__">
 <title>xfstests Results Dashboard</title>
 <link rel="stylesheet" href="style.css">
 </head>

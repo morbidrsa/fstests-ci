@@ -19,8 +19,8 @@ Routes:
     GET /app.js, /style.css -> static assets (no-cache, so deploys are picked
                               up by a plain reload; no hard refresh needed)
     GET /api/logs         -> JSON [{name, size, mtime, fstyp, total, failed,
-                                    notRun, finished, failures, assetBytes,
-                                    sidecarBytes}]
+                                    notRun, finished, failures, kernelCommit,
+                                    assetBytes, sidecarBytes}]
                              The count fields are the log's own ground-truth
                              summary ("Failed N of M tests" line, "Not run:"
                              line), computed server-side and cached per file
@@ -34,6 +34,16 @@ Routes:
     GET /logs/<filename>  -> raw log content (gzip if client accepts, >4KB);
                               a <stem>.tgz name serves that run's sidecar
                               results.tgz as an attachment download
+    GET /api/rca          -> JSON [{name, state, exit, started, ended,
+                                        mdBytes, jsonBytes}] RCA job status
+    POST /api/rca          -> start an RCA job for one finished run; requires
+                              the X-RCA-Token header (config RCA_TOKEN; empty
+                              => feature disabled, fail-closed). Body:
+                              {"name": "<log filename>"}; 202 when accepted.
+    POST /api/rca/cancel   -> kill the running job (same token gate).
+    GET /rca/<artifact>    -> RCA artifacts: <stem>.{md,json,report.txt,
+                              llm.log} from results/rca/ (stem must be a
+                              valid log stem; read-only, no token needed)
     HEAD on any GET route -> same headers, no body
 
 Requires: Python 3.7+ standard library only.
@@ -41,6 +51,7 @@ Requires: Python 3.7+ standard library only.
 
 import argparse
 import gzip
+import hmac
 import json
 import os
 import re
@@ -48,6 +59,8 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
+
+import rca
 
 LOG_RE = re.compile(r"^fstests-(\d{4}-\d{2}-\d{2})-(\d{2}:\d{2}(?::\d{2})?)\.log$",
                     re.IGNORECASE)
@@ -77,6 +90,10 @@ FO_LINE_RE     = re.compile(r"^Failed (\d+) of (\d+) tests", re.IGNORECASE)
 NOTRUN_LINE_RE = re.compile(r"^Not run:\s*(.*)", re.IGNORECASE)
 FAILURES_LINE_RE = re.compile(r"^Failures:\s*(.*)", re.IGNORECASE)
 FSTYP_LINE_RE  = re.compile(r"^FSTYP\s*--?\s*(.*)")
+# The vng runner scripts print this before booting the VM (host-side, so a
+# mid-run push cannot corrupt it): the exact commit whose kernel the run
+# booted. Last-match-wins like every other field here (there is one per log).
+KERNEL_COMMIT_RE = re.compile(r"^---\s*KERNEL-COMMIT:\s*(\S+)")
 START_MARK_RE   = re.compile(r"^---\s*%<\s*---\s*$")
 END_MARK_RE     = re.compile(r"^---\s*>%\s*---\s*$")
 B64_LINE_RE     = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
@@ -89,6 +106,16 @@ KERN_NOISE_RE   = re.compile(r"\[\s*\d+\.\d+\].*")
 
 SUMMARY_CACHE = {}            # name -> ((size, mtime_ms), summary dict)
 _CACHE_LOCK = threading.Lock()
+
+# --- kernel-bug-rca integration -----------------------------------------
+# RCA config (repo-root config file) is read once at startup - restart the
+# service after changing RCA_* knobs. The job manager (single running slot,
+# detached kernel_bug_rca.py subprocesses) lives in the rca module; this
+# file only adds the HTTP routing layer on top.
+
+RCA_CFG = {}
+RCA_TOKEN = ""
+JOBS = None                   # rca.JobManager; built in main()
 
 
 def _summarize(data):
@@ -103,6 +130,7 @@ def _summarize(data):
     fstyp = None
     failed = total = notrun = None
     failures = None
+    kernel_commit = None
     in_asset = False
     asset_chars = 0
     for line in lines:
@@ -123,6 +151,10 @@ def _summarize(data):
         if m:
             fstyp = m.group(1).strip()
             continue
+        m = KERNEL_COMMIT_RE.match(line)
+        if m:
+            kernel_commit = m.group(1)
+            continue
         m = FO_LINE_RE.match(line)
         if m:
             failed, total = int(m.group(1)), int(m.group(2))
@@ -142,6 +174,7 @@ def _summarize(data):
         "notRun": notrun if finished else None,
         "finished": finished,
         "failures": failures if finished else None,
+        "kernelCommit": kernel_commit,
         "assetBytes": int(asset_chars * 3 // 4) if asset_chars > 8 else None,
     }
 
@@ -173,6 +206,14 @@ class Handler(BaseHTTPRequestHandler):
         fname, _ = STATIC_FILES[path]
         return os.path.join(STATIC_DIR, fname)
 
+    def _index_html(self):
+        """index.html with the RCA token injected into its placeholder
+        <meta> tag. Empty token (feature disabled) ships an empty value
+        and app.js then renders no RCA controls at all (fail-closed)."""
+        with open(os.path.join(STATIC_DIR, "index.html"), "rb") as f:
+            return f.read().replace(b"__RCA_TOKEN__",
+                                    RCA_TOKEN.encode("utf-8"))
+
     def _send(self, code, body, ctype):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
         self.send_response(code)
@@ -197,11 +238,25 @@ class Handler(BaseHTTPRequestHandler):
             _, ctype = STATIC_FILES[path]
             self.send_response(200)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(os.path.getsize(fp)))
-        elif path == "/api/logs":
+            if STATIC_FILES[path][0] == "index.html":
+                length = len(self._index_html())
+            else:
+                length = os.path.getsize(fp)
+            self.send_header("Content-Length", str(length))
+        elif path == "/api/logs" or path == "/api/rca":
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", "0")
+        elif path.startswith("/rca/"):
+            name = os.path.basename(unquote(path[len("/rca/"):]))
+            ap = JOBS.artifact_path(name) if JOBS is not None else None
+            if ap is not None:
+                self.send_response(200)
+                self.send_header("Content-Type", rca.artifact_ctype(name))
+                self.send_header("Content-Length", str(os.path.getsize(ap)))
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
         elif path.startswith("/logs/"):
             name = os.path.basename(unquote(path[len("/logs/"):]))
             lp = os.path.join(RESULTS_DIR, name)
@@ -233,8 +288,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": f"static file missing: {STATIC_FILES[path][0]} (deploy the static/ directory next to server.py)"}, code=500)
                 return
             try:
-                with open(fp, "rb") as f:
-                    self._send(200, f.read(), STATIC_FILES[path][1])
+                if STATIC_FILES[path][0] == "index.html":
+                    self._send(200, self._index_html(), STATIC_FILES[path][1])
+                else:
+                    with open(fp, "rb") as f:
+                        self._send(200, f.read(), STATIC_FILES[path][1])
             except OSError as e:
                 self._json({"error": str(e)}, code=500)
             return
@@ -267,6 +325,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(out)
             except FileNotFoundError:
                 self._json([])
+            return
+
+        if path == "/api/rca":
+            self._json(JOBS.status() if JOBS is not None else [])
+            return
+
+        if path.startswith("/rca/"):
+            self._serve_rca_artifact(path[len("/rca/"):])
             return
 
         if path.startswith("/logs/"):
@@ -308,9 +374,114 @@ class Handler(BaseHTTPRequestHandler):
 
         self._json({"error": "not found"}, code=404)
 
+    # -- kernel-bug-rca routes --------------------------------------------
+    def _rca_json_body(self):
+        """Parse the request's JSON body; returns the dict, or None on any
+        parse failure (the caller decides the status code)."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        raw = self.rfile.read(n) if n > 0 else b""
+        try:
+            return json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            return None
+
+    def _rca_authed(self):
+        """True when the request carries the configured RCA token. Empty
+        configured token = feature disabled (fail-closed): always 403."""
+        if not RCA_TOKEN:
+            self._json({"error": "RCA disabled: set RCA_TOKEN in the repo "
+                                 "config and restart the service"}, code=403)
+            return False
+        tok = self.headers.get("X-RCA-Token") or ""
+        if not hmac.compare_digest(tok.encode("utf-8"),
+                                   RCA_TOKEN.encode("utf-8")):
+            self._json({"error": "bad X-RCA-Token"}, code=403)
+            return False
+        return True
+
+    def _rca_stem(self):
+        """Validated run stem from a POST body {"name": "<log filename>"},
+        or None (error response already sent)."""
+        body = self._rca_json_body()
+        name = body.get("name") if isinstance(body, dict) else None
+        if not isinstance(name, str) or not LOG_RE.match(name):
+            self._json({"error": "expected JSON body "
+                                 "{\"name\": \"<log filename>\"}"}, code=400)
+            return None
+        return name[:-4]
+
+    def _rca_start(self):
+        if not self._rca_authed():
+            return
+        stem = self._rca_stem()
+        if stem is None:
+            return
+        lp = os.path.join(RESULTS_DIR, stem + ".log")
+        try:
+            st = os.stat(lp)
+        except OSError:
+            self._json({"error": "not found"}, code=404)
+            return
+        summary = _summary_for(stem + ".log", lp, st)
+        if not summary.get("finished"):
+            self._json({"error": "run not finished yet (no 'Failed N of M' "
+                                 "summary line in the log)"}, code=400)
+            return
+        try:
+            with open(lp, "rb") as f:
+                data = f.read()
+            JOBS.start(stem, data, summary, summary.get("kernelCommit"))
+        except rca.RCAError as e:
+            self._json({"error": e.error}, code=e.code)
+            return
+        except OSError as e:
+            self._json({"error": str(e)}, code=500)
+            return
+        self._json({"name": stem + ".log", "state": "running"}, code=202)
+
+    def _rca_cancel(self):
+        if not self._rca_authed():
+            return
+        stem = self._rca_stem()
+        if stem is None:
+            return
+        try:
+            JOBS.cancel(stem)
+        except rca.RCAError as e:
+            self._json({"error": e.error}, code=e.code)
+            return
+        self._json({"name": stem + ".log", "state": "canceled"})
+
+    def _serve_rca_artifact(self, reqname):
+        name = os.path.basename(unquote(reqname))
+        if JOBS is None:
+            self._json({"error": "RCA not initialized"}, code=500)
+            return
+        ap = JOBS.artifact_path(name)
+        if ap is None:
+            self._json({"error": "not found"}, code=404)
+            return
+        try:
+            with open(ap, "rb") as f:
+                self._send(200, f.read(), rca.artifact_ctype(name))
+        except OSError as e:
+            self._json({"error": str(e)}, code=500)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path == "/api/rca":
+            self._rca_start()
+        elif path == "/api/rca/cancel":
+            self._rca_cancel()
+        else:
+            self._json({"error": "not found"}, code=404)
+
 
 def main():
-    global RESULTS_DIR
+    global RESULTS_DIR, RCA_CFG, RCA_TOKEN, JOBS
     ap = argparse.ArgumentParser(description="xfstests Results Dashboard service")
     ap.add_argument("--results", "-r", default="./results",
                     help="path to the results directory (default: ./results)")
@@ -325,10 +496,23 @@ def main():
               f"it will be checked on every request", file=sys.stderr)
     RESULTS_DIR = os.path.abspath(args.results)
 
+    # RCA config: read once at startup (restart the service after changing
+    # the RCA_* knobs). Empty RCA_TOKEN = feature disabled (fail-closed).
+    RCA_CFG = rca.load_config()
+    RCA_TOKEN = RCA_CFG.get("RCA_TOKEN", "")
+    JOBS = rca.JobManager(results_dir=RESULTS_DIR)
+    JOBS.set_config(RCA_CFG)
+
     url = f"http://{args.bind if args.bind != '0.0.0.0' else 'localhost'}:{args.port}/"
     print(f"xfstests dashboard v2.0: {url}")
     print(f"static files from: {STATIC_DIR}")
     print(f"serving logs from: {RESULTS_DIR}")
+    if RCA_TOKEN:
+        script = RCA_CFG.get("RCA_SCRIPT", "")
+        print(f"RCA: enabled (POST /api/rca, X-RCA-Token; script: {script}"
+              f"{'' if os.path.isfile(script) else ' -- MISSING'})")
+    else:
+        print("RCA: disabled (RCA_TOKEN empty in config)")
 
     httpd = ThreadingHTTPServer((args.bind, args.port), Handler)
     try:
